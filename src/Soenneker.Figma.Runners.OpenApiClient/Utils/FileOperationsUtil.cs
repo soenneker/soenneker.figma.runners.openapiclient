@@ -9,6 +9,7 @@ using Soenneker.Utils.Process.Abstract;
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Extensions.ValueTask;
@@ -70,8 +71,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         // Figma's source currently contains whitespace-only first lines in literal block scalars.
         // They are valid empty lines, but YamlDotNet rejects the trailing indentation.
         string yaml = await _fileUtil.Read(filePath, log: false, cancellationToken);
-        string normalizedYaml = string.Join(Environment.NewLine,
-            yaml.ReplaceLineEndings("\n").Split('\n').Select(static line => string.IsNullOrWhiteSpace(line) ? string.Empty : line));
+        string normalizedYaml = NormalizeYaml(yaml);
         await _fileUtil.WriteAtomically(filePath, normalizedYaml, log: false, cancellationToken).NoSync();
 
         string targetFilePath = Path.Combine(gitDirectory, "openapi.json");
@@ -136,9 +136,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             {
                 try
                 {
-                    List<string> dirFiles = await _directoryUtil.GetFilesByExtension(dir, "", false, cancellationToken);
-                    List<string> subDirs = await _directoryUtil.GetAllDirectories(dir, cancellationToken);
-                    if (dirFiles.Count == 0 && subDirs.Count == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
                         if (_logger.IsEnabled(LogLevel.Information))
@@ -155,6 +154,21 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         {
             _logger.LogError(ex, "An error occurred while cleaning the directory: {DirectoryPath}", directoryPath);
         }
+    }
+
+    private static string NormalizeYaml(string yaml)
+    {
+        var result = new StringBuilder(yaml.Length);
+        bool first = true;
+        foreach (ReadOnlySpan<char> line in yaml.AsSpan().EnumerateLines())
+        {
+            if (!first)
+                result.AppendLine();
+            if (!line.IsWhiteSpace())
+                result.Append(line);
+            first = false;
+        }
+        return result.ToString();
     }
 
     private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
