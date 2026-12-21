@@ -9,7 +9,7 @@ using Soenneker.Utils.Process.Abstract;
 using System;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Extensions.ValueTask;
@@ -26,6 +26,11 @@ namespace Soenneker.Figma.Runners.OpenApiClient.Utils;
 /// <inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
     private readonly IGitUtil _gitUtil;
@@ -75,7 +80,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await _fileUtil.WriteAtomically(filePath, normalizedYaml, log: false, cancellationToken).NoSync();
 
         string targetFilePath = Path.Combine(gitDirectory, "openapi.json");
-        await _yamlUtil.SaveAsJson(filePath, targetFilePath, cancellationToken: cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        string json = _yamlUtil.YamlToJson(normalizedYaml) ?? "{}";
+        await _fileUtil.WriteAtomically(targetFilePath, json, cancellationToken: cancellationToken).NoSync();
 
         string fixedFilePath = Path.Combine(gitDirectory, "openapi.fixed.json");
         await _fileUtil.DeleteIfExists(fixedFilePath, cancellationToken: cancellationToken);
@@ -88,7 +95,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "FigmaOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
         await BuildAndPush(gitDirectory, cancellationToken).NoSync();
     }
@@ -118,8 +125,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -140,8 +146,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
@@ -156,19 +161,40 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         }
     }
 
-    private static string NormalizeYaml(string yaml)
+    internal static string NormalizeYaml(string yaml)
     {
-        var result = new StringBuilder(yaml.Length);
+        string newline = Environment.NewLine;
+        int prefixLength = 0;
+        bool changed = false;
         bool first = true;
+        DefaultInterpolatedStringHandler result = default;
+
         foreach (ReadOnlySpan<char> line in yaml.AsSpan().EnumerateLines())
         {
+            bool blank = !line.IsEmpty && line.IsWhiteSpace();
+            if (!changed)
+            {
+                if (!blank && (first || yaml.AsSpan(prefixLength).StartsWith(newline, StringComparison.Ordinal)))
+                {
+                    prefixLength += line.Length + (first ? 0 : newline.Length);
+                    first = false;
+                    continue;
+                }
+
+                // Only rent a buffer once we encounter a line that needs normalization.
+                result = new DefaultInterpolatedStringHandler(yaml.Length, 0);
+                result.AppendFormatted(yaml.AsSpan(0, prefixLength));
+                changed = true;
+            }
+
             if (!first)
-                result.AppendLine();
-            if (!line.IsWhiteSpace())
-                result.Append(line);
+                result.AppendLiteral(newline);
+            if (!blank)
+                result.AppendFormatted(line);
             first = false;
         }
-        return result.ToString();
+
+        return changed ? result.ToStringAndClear() : yaml;
     }
 
     private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
